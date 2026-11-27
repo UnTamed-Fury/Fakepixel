@@ -1,0 +1,90 @@
+name: Compress Skyblock DB to Parquet
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  compress:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Free Disk Space
+        run: |
+          echo "Initial disk space:"
+          df -h
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force || true
+          echo "Disk space after cleanup:"
+          df -h
+
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          lfs: false
+
+      - name: Pull Database LFS Archive
+        run: |
+          git lfs pull --include="database/skyblock/*"
+          echo "LFS files downloaded:"
+          ls -lh database/skyblock/
+
+      - name: Set up Python & Tools
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y p7zip-full
+          pip install duckdb
+
+      - name: Extract 7z Archive
+        run: |
+          mkdir -p extracted_db
+          7z x database/skyblock/skyblock-db.7z.001 -oextracted_db/ -y
+          # Remove original 7z parts to reclaim ~12 GB disk immediately
+          rm -rf database/skyblock/*.7z.*
+          echo "Disk after extraction:"
+          df -h
+
+      - name: Convert to Parquet (ZSTD-19)
+        run: |
+          chmod +x scripts/compress_to_parquet.py
+          python3 scripts/compress_to_parquet.py extracted_db parquet_output
+          rm -rf extracted_db
+          echo "Disk after conversion:"
+          df -h
+
+      - name: Final Sizes Summary
+        run: |
+          echo "=== Generated Parquet Files ==="
+          ls -lh parquet_output/
+          echo "Total Parquet Size:"
+          du -sh parquet_output/
+
+      - name: Package Bundle
+        run: |
+          mkdir -p release_assets
+          # Copy individual parquet files
+          cp parquet_output/*.parquet release_assets/
+          # Create a compressed tarball split into 1.5GB parts to respect GH Release limits
+          tar -cf - -C parquet_output . | split -b 1500M - release_assets/skyblock-parquet-bundle.tar.part-
+          ls -lh release_assets/
+
+      - name: Publish to GitHub Release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete v1.0-parquet -y || true
+          git tag -d v1.0-parquet || true
+          git push origin :refs/tags/v1.0-parquet || true
+          
+          gh release create v1.0-parquet \
+            --title "Skyblock DB - Columnar Parquet (ZSTD-19)" \
+            --notes "31.58 GB of Skyblock MongoDB collections compressed into DuckDB-compatible Parquet files with Zstandard compression. Queryable directly on mobile or desktop without decompressing into RAM." \
+            release_assets/*
