@@ -70,10 +70,23 @@ jobs:
       - name: Package Bundle
         run: |
           mkdir -p release_assets
-          # Copy individual parquet files
+          # Copy all parquet files
           cp parquet_output/*.parquet release_assets/
-          # Create a compressed tarball split into 1.5GB parts to respect GH Release limits
-          tar -cf - -C parquet_output . | split -b 1500M - release_assets/skyblock-parquet-bundle.tar.part-
+          
+          # Any file larger than 1.9GB (like skyblock.profiles.parquet) must be split into < 2GB parts for GitHub Releases
+          cd release_assets
+          for f in *.parquet; do
+            sz=$(stat -c%s "$f" 2>/dev/null || stat -f%z "$f")
+            if [ "$sz" -gt 1900000000 ]; then
+              echo "Splitting large parquet asset ($f, $sz bytes) into 1500MB parts..."
+              split -b 1500M -d "$f" "${f}.part-"
+              rm -f "$f"
+            fi
+          done
+          cd ..
+          
+          # Create an all-in-one tar bundle split into 1500MB chunks
+          tar -cf - -C parquet_output . | split -b 1500M -d - release_assets/skyblock-parquet-bundle.tar.part-
           ls -lh release_assets/
 
       - name: Publish to GitHub Release
@@ -86,5 +99,5 @@ jobs:
           
           gh release create v1.0-parquet \
             --title "Skyblock DB - Columnar Parquet (ZSTD-19)" \
-            --notes "31.58 GB of Skyblock MongoDB collections compressed into DuckDB-compatible Parquet files with Zstandard compression. Queryable directly on mobile or desktop without decompressing into RAM." \
+            --notes "31.58 GB of Skyblock MongoDB collections compressed into DuckDB-compatible Parquet files (Total: 8.6 GB). Files over 2GB (like skyblock.profiles) are split into .part-00, .part-01 (recombine with: cat filename.parquet.part-* > filename.parquet). Queryable directly on mobile or desktop via DuckDB." \
             release_assets/*
